@@ -274,6 +274,18 @@ async function enrichTMDB(title, language, expectedYear = null) {
  */
 async function verifyTMDBMatch(pick, tmdb) {
   if (!tmdb.matchedTitle) return;
+
+  // Same title and a year within ±1 is the same film: festival premieres and
+  // regional releases routinely shift the year by one (Locke premiered 2013,
+  // TMDB lists 2014). The model check below rejected exactly these, so skip it.
+  const sameTitle = (a, b) =>
+    (a ?? '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '') === (b ?? '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+  const yearGap = pick.year && tmdb.year ? Math.abs(Number(pick.year) - Number(tmdb.year)) : 0;
+  if (sameTitle(pick.title, tmdb.matchedTitle) && yearGap <= 1) {
+    console.log(`[verify] ✓ exact title, year within 1: "${tmdb.matchedTitle}" (${tmdb.year})`);
+    return;
+  }
+
   const msg = await client.messages.create({
     model: MODEL,
     max_tokens: 16,
@@ -284,7 +296,9 @@ async function verifyTMDBMatch(pick, tmdb) {
         `"${pick.title}" (${pick.year ?? 'year unknown'}) and the best match was:\n\n` +
         `Title: ${tmdb.matchedTitle}\nYear: ${tmdb.year ?? '?'}\nOriginal language: ${tmdb.matchedLanguage ?? '?'}\n` +
         `Synopsis: ${(tmdb.matchedOverview ?? '').slice(0, 300)}\n\n` +
-        `Is this the same title I searched for? Reply with exactly YES or NO.`,
+        `Is this the same work I searched for? Years can differ by one or two between a festival ` +
+        `premiere and a theatrical or regional release, so judge by identity, not the exact year. ` +
+        `Reply with exactly YES or NO.`,
     }],
   });
   const answer = (msg.content.find((c) => c.type === 'text')?.text ?? '').trim().toUpperCase();
