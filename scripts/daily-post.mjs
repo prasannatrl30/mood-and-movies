@@ -427,35 +427,59 @@ async function main() {
   const postedSet = new Set(state.posted.map((p) => norm(p.title)));
   console.log(`[main] ${watched.length} watched titles, ${state.posted.length} posted so far. dry-run=${DRY_RUN}`);
 
-  const mode = chooseMode(state);
-  console.log(`[main] mode → ${mode}`);
+  const firstMode = chooseMode(state);
 
-  const pick =
-    mode === 'resurface'
-      ? await buildResurfacePick(watched, postedSet)
-      : await buildDiscoverPick(watched, postedSet);
-  console.log(`[main] pick:`, JSON.stringify(pick));
+  // GitHub's backup cron slots routinely fire hours late, past the posting
+  // window, so a single failed attempt here used to cost the whole day. Retry
+  // in-process instead: transient API errors get a fresh call, and a title that
+  // failed matching/verification is excluded so the next attempt picks another.
+  // The final attempt uses resurface, whose list carries ground-truth year and
+  // language and is the most reliable path.
+  const MAX_ATTEMPTS = 3;
+  let pick, tmdb, card;
+  for (let attempt = 1; ; attempt++) {
+    const mode = attempt === MAX_ATTEMPTS ? 'resurface' : firstMode;
+    let attemptPick = null;
+    try {
+      console.log(`[main] attempt ${attempt}/${MAX_ATTEMPTS}, mode → ${mode}`);
+      attemptPick =
+        mode === 'resurface'
+          ? await buildResurfacePick(watched, postedSet)
+          : await buildDiscoverPick(watched, postedSet);
+      console.log(`[main] pick:`, JSON.stringify(attemptPick));
 
-  const tmdb = await enrichTMDB(pick.title, pick.language, pick.year ?? null);
-  console.log(`[main] tmdb:`, JSON.stringify(tmdb));
+      const attemptTmdb = await enrichTMDB(attemptPick.title, attemptPick.language, attemptPick.year ?? null);
+      console.log(`[main] tmdb:`, JSON.stringify(attemptTmdb));
 
-  await verifyTMDBMatch(pick, tmdb);
+      await verifyTMDBMatch(attemptPick, attemptTmdb);
 
-  const posterBuffer = await fetchPosterBuffer(tmdb.poster);
-  if (!posterBuffer) throw new Error(`No poster found for "${pick.title}" — skipping to avoid a blank card`);
+      const posterBuffer = await fetchPosterBuffer(attemptTmdb.poster);
+      if (!posterBuffer) throw new Error(`No poster found for "${attemptPick.title}" — skipping to avoid a blank card`);
 
-  const meta = [tmdb.year, pick.genre, pick.language, pick.runtime].filter(Boolean).join('  ·  ');
-  const theme = pickTheme(pick, state.posted.length);
-  console.log(`[main] theme → ${theme}`);
-  const card = await renderCard({
-    posterBuffer,
-    mood: pick.mood,
-    title: pick.title,
-    reason: pick.reason,
-    meta,
-    handle: process.env.IG_HANDLE || '@moodandmovies_',
-    theme,
-  });
+      const meta = [attemptTmdb.year, attemptPick.genre, attemptPick.language, attemptPick.runtime].filter(Boolean).join('  ·  ');
+      const theme = pickTheme(attemptPick, state.posted.length);
+      console.log(`[main] theme → ${theme}`);
+      card = await renderCard({
+        posterBuffer,
+        mood: attemptPick.mood,
+        title: attemptPick.title,
+        reason: attemptPick.reason,
+        meta,
+        handle: process.env.IG_HANDLE || '@moodandmovies_',
+        theme,
+      });
+      pick = attemptPick;
+      tmdb = attemptTmdb;
+      break;
+    } catch (err) {
+      annotate('warning', `Attempt ${attempt} failed`, err);
+      if (attempt >= MAX_ATTEMPTS) throw err;
+      if (attemptPick?.title) postedSet.add(norm(attemptPick.title));
+      const waitSec = attempt * 30;
+      console.log(`[main] retrying in ${waitSec}s…`);
+      await new Promise((r) => setTimeout(r, waitSec * 1000));
+    }
+  }
 
   mkdirSync(join(ROOT, 'posts'), { recursive: true });
   const stamp = sydneyDate();
@@ -490,7 +514,18 @@ async function main() {
   saveState(state);
 }
 
+// Emit a GitHub Actions annotation so the error text appears on the run summary
+// (and in the public check-run API), not only in the admin-only raw log.
+function annotate(level, title, err) {
+  const msg = String(err?.stack ?? err?.message ?? err).split('\n').slice(0, 3).join(' | ');
+  console.error(`[main] ${title}: ${msg}`);
+  if (process.env.GITHUB_ACTIONS) {
+    const escape = (s) => s.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+    console.log(`::${level} title=${escape(title)}::${escape(msg)}`);
+  }
+}
+
 main().catch((err) => {
-  console.error('[main] ❌', err.message);
+  annotate('error', 'Daily post failed', err);
   process.exit(1);
 });
